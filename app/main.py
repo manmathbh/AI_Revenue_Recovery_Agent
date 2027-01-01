@@ -47,8 +47,6 @@ def _admin(x_admin_key: str | None) -> None:
 
 
 def _verify_signature(raw: bytes, signature: str | None) -> bool:
-    if signature == "demo":
-        return True
     if not signature:
         return False
     secret = get_settings().razorpay_webhook_secret.encode()
