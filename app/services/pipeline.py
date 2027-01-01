@@ -384,7 +384,8 @@ async def _step(session: AsyncSession, case: RecoveryCase, deps: ExecutorDeps, c
             await _force_escalation_decision(session, case, "contact cap reached; ladder escalates to human")
             await case_service.transition(session, case, CaseStatus.DIAGNOSED, actor=Actor.SYSTEM, reason="ladder re-entry")
             return True
-        if not deps.fast_forward:
+        cooldown = timedelta(minutes=st.cooldown_minutes(case.retry_count))
+        if not deps.fast_forward and case.last_attempt_at and clock.now() < case.last_attempt_at + cooldown:
             return False  # live mode: wait for the cooldown before re-diagnosing
         # Cooldown elapses before the next attempt is even proposed.
         clock.advance_minutes(st.cooldown_minutes(case.retry_count))
@@ -424,13 +425,17 @@ async def _expire_open_escalations(session: AsyncSession, case: RecoveryCase) ->
     await session.flush()
 
 
-async def advance_case(session: AsyncSession, case: RecoveryCase, deps: ExecutorDeps, clock: VirtualClock) -> None:
-    """Run a case to a terminal state (bounded by MAX_STEPS)."""
+async def advance_case(session: AsyncSession, case: RecoveryCase, deps: ExecutorDeps, clock: VirtualClock) -> bool:
+    """Advance a case until it is terminal or has to wait (bounded by MAX_STEPS).
+
+    A waiting case (cooldown, human approval) stays open. Returns whether it moved.
+    """
     steps = 0
     while not is_terminal(case.status) and steps < MAX_STEPS:
         steps += 1
         moved = await _step(session, case, deps, clock)
         if not moved:
-            break
+            return steps > 1
     if not is_terminal(case.status):
         await verification.close_unrecovered(session, case, reason="step budget exhausted")
+    return steps > 0

@@ -1,8 +1,8 @@
 """Live worker loop: claim active cases (SKIP LOCKED) and advance them.
 
 Batch/deterministic behavior lives in app.batch.run_eval; this is the always-on
-service for real webhook-driven traffic. A virtual clock is NOT used here —
-policy WAIT verdicts leave the case parked and re-claimed after the poll delay.
+service for real webhook-driven traffic. A virtual clock is NOT used here:
+cases waiting for a cooldown or a human stay open until they are ready.
 """
 
 from __future__ import annotations
@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, or_, select
 
-from app.db.enums import ACTIVE_CASE_STATUSES
+from app.db.enums import ACTIVE_CASE_STATUSES, CaseStatus
 from app.db.models import RecoveryCase
 from app.db.session import session_scope
+from app.domain.strategies import COOLDOWN_MINUTES
 from app.executors.actions import ExecutorDeps
 from app.integrations.razorpay import RazorpayAdapter
 from app.integrations.simulated_gateway import SimulatedGatewayAdapter
@@ -52,26 +53,51 @@ async def build_deps() -> ExecutorDeps:
     )
 
 
+def _ready(now: datetime):
+    """Active cases that can move now: not waiting for a human or a cooldown."""
+    cooldown = case(
+        *((RecoveryCase.retry_count <= n, timedelta(minutes=m)) for n, m in enumerate(COOLDOWN_MINUTES)),
+        else_=timedelta(minutes=COOLDOWN_MINUTES[-1]),
+    )
+    return and_(
+        RecoveryCase.status.in_(ACTIVE_CASE_STATUSES - {CaseStatus.AWAITING_APPROVAL}),
+        or_(
+            RecoveryCase.status != CaseStatus.VERIFYING,
+            RecoveryCase.last_attempt_at.is_(None),
+            RecoveryCase.last_attempt_at + cooldown <= now,
+        ),
+    )
+
+
 async def tick(deps: ExecutorDeps) -> int:
-    """Claim and advance up to CLAIM_BATCH cases. Returns cases processed."""
-    processed = 0
+    """Advance up to CLAIM_BATCH ready cases. Returns how many moved.
+
+    Each case has its own transaction, so one failure does not undo the others.
+    """
+    moved = 0
     clock = RealtimeClock(datetime.now(UTC))
+    ready = _ready(clock.now())
     async with session_scope() as session:
         ids = (
             await session.execute(
-                select(RecoveryCase.id)
-                .where(RecoveryCase.status.in_(list(ACTIVE_CASE_STATUSES)))
-                .order_by(RecoveryCase.created_at)
-                .limit(CLAIM_BATCH)
+                select(RecoveryCase.id).where(ready).order_by(RecoveryCase.created_at).limit(CLAIM_BATCH)
             )
         ).scalars().all()
-        for cid in ids:
-            case = await load_case_full(session, cid)
-            if case is None:
-                continue
-            await advance_case(session, case, deps, clock)
-            processed += 1
-    return processed
+    for cid in ids:
+        try:
+            async with session_scope() as session:
+                claimed = await session.scalar(
+                    select(RecoveryCase.id)
+                    .where(RecoveryCase.id == cid, ready)
+                    .with_for_update(skip_locked=True)
+                )
+                if claimed is None:
+                    continue  # another worker has it, or it changed
+                row = await load_case_full(session, cid)
+                moved += bool(row and await advance_case(session, row, deps, clock))
+        except Exception:
+            log.exception("case %s failed", cid)
+    return moved
 
 
 async def main() -> None:

@@ -54,7 +54,7 @@ app/            FastAPI app (api, domain, agent, executors, verification, integr
 scripts/        generate_dataset, load_dataset, evaluate, replay_webhook, demo_reset
 data/           dataset_v1.jsonl + ground truth (committed, seed 42)
 tests/          unit, integration, e2e, agent_eval
-frontend/       Next.js dashboard
+frontend/       React + Vite dashboard
 reports/        generated evaluation reports
 ```
 
